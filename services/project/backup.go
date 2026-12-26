@@ -56,98 +56,38 @@ func getRandomName(name string) string {
 	return name + " - " + random.String(10)
 }
 
-func makeUniqueNames[T any](items []T, getter func(item *T) string, setter func(item *T, name string)) {
+func makeUniqueNames[T any](items []T, name func(*T) *string) {
+	if len(items) < 2 {
+		return
+	}
+
+	// Keep the first occurrence and draw suffixes in the original reverse order.
+	first := make(map[string]int, len(items))
 	for i := len(items) - 1; i >= 0; i-- {
-		for k, other := range items {
-			if k == i {
-				break
-			}
+		first[*name(&items[i])] = i
+	}
 
-			name := getter(&items[i])
-
-			if name == getter(&other) {
-				randomName := getRandomName(name)
-				setter(&items[i], randomName)
-				break
-			}
+	for i := len(items) - 1; i > 0; i-- {
+		field := name(&items[i])
+		if first[*field] != i {
+			*field = getRandomName(*field)
 		}
 	}
 }
 
 func (b *BackupDB) makeUniqueNames() {
-
-	makeUniqueNames(b.templates, func(item *db.Template) string {
-		return item.Name
-	}, func(item *db.Template, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.repositories, func(item *db.Repository) string {
-		return item.Name
-	}, func(item *db.Repository, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.inventories, func(item *db.Inventory) string {
-		return item.Name
-	}, func(item *db.Inventory, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.environments, func(item *db.Environment) string {
-		return item.Name
-	}, func(item *db.Environment, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.keys, func(item *db.AccessKey) string {
-		return item.Name
-	}, func(item *db.AccessKey, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.views, func(item *db.View) string {
-		return item.Title
-	}, func(item *db.View, name string) {
-		item.Title = name
-	})
-
-	makeUniqueNames(b.endpoints, func(item *db.Endpoint) string {
-		return item.Name
-	}, func(item *db.Endpoint, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.integrationGroups, func(item *db.IntegrationGroup) string {
-		return item.Name
-	}, func(item *db.IntegrationGroup, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.integrations, func(item *db.Integration) string {
-		return item.Name
-	}, func(item *db.Integration, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.schedules, func(item *db.Schedule) string {
-		return item.Name
-	}, func(item *db.Schedule, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.runners, func(item *db.Runner) string {
-		return item.Name
-	}, func(item *db.Runner, name string) {
-		item.Name = name
-	})
-
-	makeUniqueNames(b.workflows, func(item *db.WorkflowTemplate) string {
-		return item.Name
-	}, func(item *db.WorkflowTemplate, name string) {
-		item.Name = name
-	})
-
+	makeUniqueNames(b.templates, func(item *db.Template) *string { return &item.Name })
+	makeUniqueNames(b.repositories, func(item *db.Repository) *string { return &item.Name })
+	makeUniqueNames(b.inventories, func(item *db.Inventory) *string { return &item.Name })
+	makeUniqueNames(b.environments, func(item *db.Environment) *string { return &item.Name })
+	makeUniqueNames(b.keys, func(item *db.AccessKey) *string { return &item.Name })
+	makeUniqueNames(b.views, func(item *db.View) *string { return &item.Title })
+	makeUniqueNames(b.endpoints, func(item *db.Endpoint) *string { return &item.Name })
+	makeUniqueNames(b.integrationGroups, func(item *db.IntegrationGroup) *string { return &item.Name })
+	makeUniqueNames(b.integrations, func(item *db.Integration) *string { return &item.Name })
+	makeUniqueNames(b.schedules, func(item *db.Schedule) *string { return &item.Name })
+	makeUniqueNames(b.runners, func(item *db.Runner) *string { return &item.Name })
+	makeUniqueNames(b.workflows, func(item *db.WorkflowTemplate) *string { return &item.Name })
 }
 
 func (b *BackupDB) load(projectID int, store db.Store, workflowStore db.WorkflowManager) (err error) {

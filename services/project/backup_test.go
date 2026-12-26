@@ -17,10 +17,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-type testItem struct {
-	Name string
-}
-
 func TestBackupProject(t *testing.T) {
 	previousConfig := util.Config
 	t.Cleanup(func() { util.Config = previousConfig })
@@ -578,39 +574,33 @@ func TestVerify_RejectsUnknownInventorySource(t *testing.T) {
 // workflow persistence is a Pro feature requiring the real workflow store
 // (the open-source build only has the no-op stub).
 
-func isUnique(items []testItem) bool {
-	for i, item := range items {
-		for k, other := range items {
-			if i == k {
-				continue
-			}
-
-			if item.Name == other.Name {
-				return false
-			}
-		}
-	}
-
-	return true
-}
-
 func TestMakeUniqueNames(t *testing.T) {
-	items := []testItem{
-		{Name: "Project"},
-		{Name: "Solution"},
-		{Name: "Project"},
-		{Name: "Project"},
-		{Name: "Project"},
-		{Name: "Project"},
+	b := BackupDB{
+		views: []db.View{{Title: "Project"}, {Title: "Solution"}, {Title: "Project"}},
+		endpoints: []db.Endpoint{
+			{ID: 1, Name: "Project"},
+			{ID: 2, Name: "Project"},
+			{ID: 3, Name: "Project"},
+		},
+		integrationGroups: []db.IntegrationGroup{{Name: "Project", EndpointID: 2}},
 	}
 
-	makeUniqueNames(items, func(item *testItem) string {
-		return item.Name
-	}, func(item *testItem, name string) {
-		item.Name = name
-	})
+	b.makeUniqueNames()
+	backup, err := b.format()
+	require.NoError(t, err)
 
-	assert.True(t, isUnique(items), "Not unique names")
+	require.Len(t, backup.Views, 3)
+	assert.Equal(t, "Project", backup.Views[0].Title)
+	assert.Equal(t, "Solution", backup.Views[1].Title)
+	assert.Regexp(t, "^Project - .{10}$", backup.Views[2].Title)
+	require.Len(t, backup.Endpoints, 3)
+	assert.Equal(t, "Project", backup.Endpoints[0].Name)
+	assert.Regexp(t, "^Project - .{10}$", backup.Endpoints[1].Name)
+	assert.Regexp(t, "^Project - .{10}$", backup.Endpoints[2].Name)
+	assert.NotEqual(t, backup.Endpoints[1].Name, backup.Endpoints[2].Name)
+	require.Len(t, backup.IntegrationGroups, 1)
+	assert.Equal(t, "Project", backup.IntegrationGroups[0].Name)
+	assert.Equal(t, backup.Endpoints[1].Name, backup.IntegrationGroups[0].Endpoint)
 }
 
 // TestBackupProject_HostConfig covers the credential mappings through a full
