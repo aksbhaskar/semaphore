@@ -1,9 +1,12 @@
 package sql
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/semaphoreui/semaphore/db"
+	"github.com/semaphoreui/semaphore/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +35,66 @@ func newTemplateTestProject(t *testing.T, store *SqlDb) (projectID int, reposito
 	require.NoError(t, err)
 
 	return project.ID, repo.ID
+}
+
+type templateEnvironmentReads struct{ count int }
+
+func (n *templateEnvironmentReads) Printf(format string, args ...any) {
+	if strings.Contains(strings.ToLower(fmt.Sprintf(format, args...)), "from project__template_environment ") {
+		n.count++
+	}
+}
+
+func TestTemplateEnvironmentBatches(t *testing.T) {
+	old := util.Config
+	t.Cleanup(func() { util.Config = old })
+	store := InitConfigCreateTestStore()
+	t.Cleanup(store.Close)
+	projectID, repositoryID := newTemplateTestProject(t, store)
+	first, err := store.CreateEnvironment(db.Environment{ProjectID: projectID, Name: "first", JSON: "{}"})
+	require.NoError(t, err)
+	last, err := store.CreateEnvironment(db.Environment{ProjectID: projectID, Name: "last", JSON: "{}"})
+	require.NoError(t, err)
+
+	create := func(name string, ids ...int) db.Template {
+		t.Helper()
+		tpl, err := store.CreateTemplate(db.Template{
+			ProjectID: projectID, RepositoryID: repositoryID, Name: name, Playbook: "play.yml", EnvironmentIDs: ids,
+		})
+		require.NoError(t, err)
+		return tpl
+	}
+	both := create("c", last.ID, first.ID, last.ID)
+	one := create("b", last.ID)
+	empty := create("a")
+	other, err := store.CreateProject(db.Project{Name: "other"})
+	require.NoError(t, err)
+	_, err = store.exec("insert into project__template_environment (project_id, template_id, environment_id) values (?, ?, ?)",
+		other.ID, empty.ID, first.ID)
+	require.NoError(t, err)
+
+	var reads templateEnvironmentReads
+	store.Sql().TraceOn("", &reads)
+	list, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	store.Sql().TraceOff()
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	assert.Equal(t, 1, reads.count)
+	assert.Equal(t, []int{empty.ID, one.ID, both.ID}, []int{list[0].ID, list[1].ID, list[2].ID})
+	assert.Equal(t, []int{}, list[0].EnvironmentIDs)
+	assert.Zero(t, list[0].EnvironmentID)
+	assert.Equal(t, []int{last.ID}, list[1].EnvironmentIDs)
+	assert.Equal(t, []int{first.ID, last.ID}, list[2].EnvironmentIDs)
+	assert.Equal(t, first.ID, list[2].EnvironmentID)
+
+	// Simulate a malformed junction row without changing the fixture's constraints.
+	_, err = store.exec("create temp table project__template_environment as select * from main.project__template_environment")
+	require.NoError(t, err)
+	_, err = store.exec("update project__template_environment set environment_id='bad' where template_id=?", one.ID)
+	require.NoError(t, err)
+	partial, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	require.ErrorContains(t, err, "environment_id")
+	assert.Equal(t, list[:1], partial)
 }
 
 func TestCreateTemplateReturnsPersistedVaultIDs(t *testing.T) {

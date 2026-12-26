@@ -194,6 +194,57 @@ func (d *SqlDb) GetTemplateEnvironments(projectID int, templateID int) (environm
 	return
 }
 
+type templateEnvironments struct {
+	ids []int
+	err error
+}
+
+func (d *SqlDb) getTemplateEnvironmentsByID(projectID int, templateIDs []int) (map[int]templateEnvironments, error) {
+	groups := make(map[int]templateEnvironments, len(templateIDs))
+	if len(templateIDs) == 0 {
+		return groups, nil
+	}
+	if len(templateIDs) == 1 {
+		ids, err := d.GetTemplateEnvironments(projectID, templateIDs[0])
+		groups[templateIDs[0]] = templateEnvironments{ids: ids}
+		return groups, err
+	}
+
+	query := "select environment_id, template_id from project__template_environment " +
+		"where project_id=? and template_id in (" + sq.Placeholders(len(templateIDs)) + ") " +
+		"order by template_id, environment_id"
+	args := make([]any, len(templateIDs)+1)
+	args[0] = projectID
+	for i, id := range templateIDs {
+		args[i+1] = id
+	}
+
+	rows, err := d.Sql().Query(d.PrepareQuery(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck
+
+	for rows.Next() {
+		var environmentID, templateID int
+		if err := rows.Scan(&environmentID, &templateID); err != nil {
+			// Report a bad environment at its template's position in the list,
+			// which can differ from the order of the junction rows.
+			if rows.Scan(new(any), &templateID) != nil {
+				return nil, err
+			}
+			if groups[templateID].err == nil {
+				groups[templateID] = templateEnvironments{err: err}
+			}
+			continue
+		}
+		group := groups[templateID]
+		group.ids = append(group.ids, environmentID)
+		groups[templateID] = group
+	}
+	return groups, rows.Err()
+}
+
 func (d *SqlDb) UpdateTemplateEnvironments(projectID int, templateID int, environmentIDs []int) (err error) {
 	_, err = d.exec(
 		"delete from project__template_environment where project_id=? and template_id=?",
@@ -413,7 +464,10 @@ func (d *SqlDb) getTemplates(
 		return
 	}
 
-	for _, tpl := range tpls {
+	// A batch plus the project ID fits SQLite builds limited to 999 parameters.
+	const batchSize = 500
+	var environments map[int]templateEnvironments
+	for i, tpl := range tpls {
 		template := tpl.TemplateWithPerms
 
 		if g, ok := grants[template.ID]; ok {
@@ -451,10 +505,22 @@ func (d *SqlDb) getTemplates(
 			}
 		}
 
-		template.EnvironmentIDs, err = d.GetTemplateEnvironments(projectID, template.ID)
-		if err != nil {
-			return
+		if i%batchSize == 0 {
+			batch := tpls[i:min(i+batchSize, len(tpls))]
+			ids := make([]int, len(batch))
+			for j := range batch {
+				ids[j] = batch[j].ID
+			}
+			environments, err = d.getTemplateEnvironmentsByID(projectID, ids)
+			if err != nil {
+				return
+			}
 		}
+		group := environments[template.ID]
+		if group.err != nil {
+			return templates, group.err
+		}
+		template.EnvironmentIDs = append([]int{}, group.ids...)
 
 		// For backward compatibility
 		if len(template.EnvironmentIDs) > 0 {
