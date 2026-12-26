@@ -87,6 +87,7 @@ func taskIDs(tasks []db.TaskWithTpl) []int {
 
 func TestVisibility_Templates(t *testing.T) {
 	f := newVisibilityFixture(t)
+	latestTask := map[int]int{f.a.ID: f.taskA.ID, f.b.ID: f.nodeTask.ID}
 	tests := []struct {
 		name   string
 		viewer *db.Viewer
@@ -104,6 +105,10 @@ func TestVisibility_Templates(t *testing.T) {
 			templates, err := f.store.GetTemplatesWithPermissions(f.projectID, f.nobody.ID, db.TemplateFilter{Viewer: tt.viewer}, db.RetrieveQueryParams{})
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, templateNames(templates))
+			for _, tpl := range templates {
+				require.NotNil(t, tpl.LastTask)
+				assert.Equal(t, latestTask[tpl.ID], tpl.LastTask.ID)
+			}
 		})
 	}
 }
