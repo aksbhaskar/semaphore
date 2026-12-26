@@ -421,13 +421,10 @@ func (d *SqlDb) getTemplates(
 		}
 
 		if tpl.LastTaskID != nil {
-			for _, tsk := range tasks {
-				if tsk.ID == *tpl.LastTaskID {
-					// err = tsk.Fill(d)
-					// if err != nil {
-					// 	return
-					// }
-					template.LastTask = &tsk
+			for i := range tasks {
+				if tasks[i].ID == *tpl.LastTaskID {
+					task := tasks[i]
+					template.LastTask = &task
 					break
 				}
 			}
