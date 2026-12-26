@@ -65,3 +65,6 @@ __debug_bin*
 /AGENTS/tmp/*
 /docs/
 /website/
+AGENTS.md
+.Codex/
+settings.local.json

@@ -869,6 +869,71 @@ func TestRestore_DropsUnknownPermissionBits(t *testing.T) {
 	assert.Equal(t, db.CanManageProjectResources, perms[0].Permissions)
 }
 
+type backupAliasReads struct {
+	db.Store
+	endpoints []db.Endpoint
+	single    int
+	project   int
+}
+
+func (s *backupAliasReads) GetEndpoints(int, db.RetrieveQueryParams) ([]db.Endpoint, error) {
+	return s.endpoints, nil
+}
+
+func (s *backupAliasReads) GetEndpointAliases(projectID, endpointID int) ([]db.EndpointAlias, error) {
+	s.single++
+	return s.Store.GetEndpointAliases(projectID, endpointID)
+}
+
+func (s *backupAliasReads) GetProjectEndpointAliases(projectID int) ([]db.EndpointAlias, error) {
+	s.project++
+	return s.Store.GetProjectEndpointAliases(projectID)
+}
+
+func TestBackup_EndpointAliasReads(t *testing.T) {
+	previousConfig := util.Config
+	t.Cleanup(func() { util.Config = previousConfig })
+	store := sql.InitConfigCreateTestStore()
+	t.Cleanup(store.Close)
+	proj, err := store.CreateProject(db.Project{Name: "hooks"})
+	require.NoError(t, err)
+
+	var endpoints []db.Endpoint
+	for _, name := range []string{"first", "empty", "created later"} {
+		ep, err := store.CreateEndpoint(db.Endpoint{ProjectID: proj.ID, Name: name})
+		require.NoError(t, err)
+		endpoints = append(endpoints, ep)
+	}
+	add := func(ep db.Endpoint, alias string) db.EndpointAlias {
+		t.Helper()
+		a, err := store.CreateEndpointAlias(db.EndpointAlias{ProjectID: proj.ID, EndpointID: ep.ID, Alias: alias})
+		require.NoError(t, err)
+		return a
+	}
+	first := add(endpoints[0], "zulu")
+	add(endpoints[2], "excluded")
+	second := add(endpoints[0], "alpha")
+
+	for _, tt := range []struct {
+		name                   string
+		count, single, project int
+		want                   map[int][]db.EndpointAlias
+	}{
+		{"none", 0, 0, 0, map[int][]db.EndpointAlias{}},
+		{"one", 1, 1, 0, map[int][]db.EndpointAlias{endpoints[0].ID: {first, second}}},
+		{"multiple", 2, 0, 1, map[int][]db.EndpointAlias{endpoints[0].ID: {first, second}, endpoints[1].ID: {}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reads := &backupAliasReads{Store: store, endpoints: endpoints[:tt.count]}
+			var b BackupDB
+			require.NoError(t, b.load(proj.ID, reads, proFactory.NewWorkflowStore(store)))
+			assert.Equal(t, tt.single, reads.single)
+			assert.Equal(t, tt.project, reads.project)
+			assert.Equal(t, tt.want, b.endpointAliases)
+		})
+	}
+}
+
 // A template integration round-trips with its target by name; an
 // integration whose workflow the store cannot return (the open-source
 // workflow store persists nothing) is left out of the backup instead of being
