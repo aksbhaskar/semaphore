@@ -266,11 +266,27 @@ func (b *BackupDB) load(projectID int, store db.Store, workflowStore db.Workflow
 		return
 	}
 
-	b.endpointAliases = make(map[int][]db.EndpointAlias)
-	for _, o := range b.endpoints {
-		b.endpointAliases[o.ID], err = store.GetEndpointAliases(projectID, o.ID)
+	b.endpointAliases = make(map[int][]db.EndpointAlias, len(b.endpoints))
+	if len(b.endpoints) == 1 {
+		id := b.endpoints[0].ID
+		b.endpointAliases[id], err = store.GetEndpointAliases(projectID, id)
 		if err != nil {
 			return
+		}
+	} else if len(b.endpoints) > 1 {
+		var aliases []db.EndpointAlias
+		aliases, err = store.GetProjectEndpointAliases(projectID)
+		if err != nil {
+			return
+		}
+		// An endpoint created after GetEndpoints is outside this backup.
+		for _, endpoint := range b.endpoints {
+			b.endpointAliases[endpoint.ID] = []db.EndpointAlias{}
+		}
+		for _, alias := range aliases {
+			if current, ok := b.endpointAliases[alias.EndpointID]; ok {
+				b.endpointAliases[alias.EndpointID] = append(current, alias)
+			}
 		}
 	}
 
