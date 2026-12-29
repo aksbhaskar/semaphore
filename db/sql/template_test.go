@@ -185,6 +185,20 @@ func TestTemplateEnvironmentBatches(t *testing.T) {
 	partial, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
 	require.ErrorContains(t, err, "environment_id")
 	assert.Equal(t, list[:1], partial)
+
+	// A later statement failure must not hide the earlier conversion error
+	// or discard the templates that precede it in list order.
+	_, err = store.exec(fmt.Sprintf(`alter table temp.project__template_environment rename to memberships;
+		create temp view project__template_environment as
+		select project_id, template_id,
+			case when template_id=%d then abs(-9223372036854775808) else environment_id end as environment_id
+		from memberships`, both.ID))
+	require.NoError(t, err)
+	_, err = store.GetTemplateEnvironments(projectID, both.ID)
+	require.ErrorContains(t, err, "integer overflow")
+	partial, err = store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	require.ErrorContains(t, err, "environment_id")
+	assert.Equal(t, list[:1], partial)
 }
 
 func TestCreateTemplateReturnsPersistedVaultIDs(t *testing.T) {
