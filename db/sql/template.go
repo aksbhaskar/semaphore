@@ -2,11 +2,17 @@ package sql
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
 
 	sq "github.com/Masterminds/squirrel"
+	"github.com/go-gorp/gorp/v3"
 	"github.com/semaphoreui/semaphore/db"
 	"github.com/semaphoreui/semaphore/pkg/common_errors"
+	"github.com/semaphoreui/semaphore/util"
 	log "github.com/sirupsen/logrus"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // validateTemplateNameIsFree rejects a template name which is already used by
@@ -192,6 +198,92 @@ func (d *SqlDb) GetTemplateEnvironments(projectID int, templateID int) (environm
 	}
 
 	return
+}
+
+type templateEnvironments struct {
+	ids []int
+	err error
+}
+
+func readTemplateEnvironmentBatch(tx *gorp.Transaction, projectID int, templateIDs []int) (map[int]templateEnvironments, error) {
+	groups := make(map[int]templateEnvironments, len(templateIDs))
+	query := "select environment_id, template_id from project__template_environment " +
+		"where project_id=? and template_id in (" + sq.Placeholders(len(templateIDs)) + ") " +
+		"order by template_id, environment_id"
+	args := make([]any, len(templateIDs)+1)
+	args[0] = projectID
+	for i, id := range templateIDs {
+		args[i+1] = id
+	}
+
+	rows, err := tx.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close() //nolint:errcheck
+
+	for rows.Next() {
+		var environmentID, templateID int
+		if err := rows.Scan(&environmentID, &templateID); err != nil {
+			// Report a bad environment at its template's position in the list,
+			// which can differ from the order of the junction rows.
+			if rows.Scan(new(any), &templateID) != nil {
+				return nil, err
+			}
+			if groups[templateID].err == nil {
+				groups[templateID] = templateEnvironments{err: err}
+			}
+			continue
+		}
+		group := groups[templateID]
+		group.ids = append(group.ids, environmentID)
+		groups[templateID] = group
+	}
+	return groups, rows.Err()
+}
+
+// Read SQLite memberships in one snapshot. Release the single connection
+// before the caller starts fetching vaults.
+func (d *SqlDb) getTemplateEnvironmentsByID(projectID int, ids []int) (map[int]templateEnvironments, int, error) {
+	tx, err := d.Sql().Begin()
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	// Allow for the project ID even on builds limited to 999 parameters.
+	const batchSize = 500
+	groups := make(map[int]templateEnvironments, len(ids))
+	for i := 0; i < len(ids); i += batchSize {
+		batch := ids[i:min(i+batchSize, len(ids))]
+		rows, err := readTemplateEnvironmentBatch(tx, projectID, batch)
+		if err == nil {
+			maps.Copy(groups, rows)
+			continue
+		}
+
+		// An expression can fail before SQLite yields any rows. Bisect only
+		// this batch in list order to recover a verified prefix in at most
+		// nine more reads. Never retry busy, I/O or interrupt errors.
+		probeErr := err
+		for len(batch) > 1 {
+			var failure *sqlite.Error
+			if probeErr != nil && (!errors.As(probeErr, &failure) || failure.Code() != sqlite3.SQLITE_ERROR) {
+				break
+			}
+			mid := len(batch) / 2
+			rows, probeErr = readTemplateEnvironmentBatch(tx, projectID, batch[:mid])
+			if probeErr != nil {
+				batch = batch[:mid]
+				continue
+			}
+			maps.Copy(groups, rows)
+			i += mid
+			batch = batch[mid:]
+		}
+		return groups, i, err
+	}
+	return groups, len(ids), nil
 }
 
 func (d *SqlDb) UpdateTemplateEnvironments(projectID int, templateID int, environmentIDs []int) (err error) {
@@ -413,7 +505,18 @@ func (d *SqlDb) getTemplates(
 		return
 	}
 
-	for _, tpl := range tpls {
+	var environments map[int]templateEnvironments
+	var readErr error
+	complete := len(tpls)
+	if d.GetDialect() == util.DbDriverSQLite && len(tpls) > 1 {
+		ids := make([]int, len(tpls))
+		for i := range tpls {
+			ids[i] = tpls[i].ID
+		}
+		environments, complete, readErr = d.getTemplateEnvironmentsByID(projectID, ids)
+	}
+
+	for i, tpl := range tpls {
 		template := tpl.TemplateWithPerms
 
 		if g, ok := grants[template.ID]; ok {
@@ -451,9 +554,20 @@ func (d *SqlDb) getTemplates(
 			}
 		}
 
-		template.EnvironmentIDs, err = d.GetTemplateEnvironments(projectID, template.ID)
-		if err != nil {
-			return
+		if i == complete {
+			return templates, readErr
+		}
+		if environments == nil {
+			template.EnvironmentIDs, err = d.GetTemplateEnvironments(projectID, template.ID)
+			if err != nil {
+				return
+			}
+		} else {
+			group := environments[template.ID]
+			if group.err != nil {
+				return templates, group.err
+			}
+			template.EnvironmentIDs = append([]int{}, group.ids...)
 		}
 
 		// For backward compatibility

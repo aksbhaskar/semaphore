@@ -1,9 +1,15 @@
 package sql
 
 import (
+	"database/sql"
+	"fmt"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/go-gorp/gorp/v3"
 	"github.com/semaphoreui/semaphore/db"
+	"github.com/semaphoreui/semaphore/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -32,6 +38,167 @@ func newTemplateTestProject(t *testing.T, store *SqlDb) (projectID int, reposito
 	require.NoError(t, err)
 
 	return project.ID, repo.ID
+}
+
+type templateEnvironmentReads struct {
+	count      int
+	afterQuery func(int)
+}
+
+func (n *templateEnvironmentReads) Printf(format string, args ...any) {
+	if strings.Contains(strings.ToLower(fmt.Sprintf(format, args...)), "from project__template_environment ") {
+		n.count++
+		if n.afterQuery != nil {
+			n.afterQuery(n.count)
+		}
+	}
+}
+
+func TestTemplateEnvironmentSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "memberships.db")
+	reader, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, reader.Close()) })
+	_, err = reader.Exec(`
+		pragma journal_mode=WAL;
+		create table project__template_environment (project_id integer, template_id integer, environment_id integer);
+		insert into project__template_environment values (1,999,9), (1,999,7), (1,1,8), (2,1,20)`)
+	require.NoError(t, err)
+	writer, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, writer.Close()) })
+
+	store := CreateDb(util.DbDriverSQLite)
+	store.connection.sql = &gorp.DbMap{Db: reader, Dialect: gorp.SqliteDialect{}}
+	ids := make([]int, 1001)
+	for i := range ids {
+		ids[i] = len(ids) - i
+	}
+	ids[500] = 999
+	reads := templateEnvironmentReads{afterQuery: func(n int) {
+		if n == 2 {
+			_, err := writer.Exec("update project__template_environment set environment_id=environment_id+10 where project_id=1")
+			require.NoError(t, err)
+		}
+	}}
+	store.Sql().TraceOn("", &reads)
+	groups, n, err := store.getTemplateEnvironmentsByID(1, ids)
+	store.Sql().TraceOff()
+	require.NoError(t, err)
+	require.Equal(t, len(ids), n)
+	assert.Equal(t, 3, reads.count)
+	assert.Equal(t, []int{7, 9}, groups[999].ids)
+	assert.Empty(t, groups[2].ids)
+	assert.Equal(t, []int{8}, groups[1].ids)
+	updated, _, err := store.getTemplateEnvironmentsByID(1, []int{999, 1})
+	require.NoError(t, err)
+	assert.Equal(t, []int{17, 19}, updated[999].ids)
+	assert.Equal(t, []int{18}, updated[1].ids)
+}
+
+func TestTemplateEnvironmentStatementError(t *testing.T) {
+	old := util.Config
+	t.Cleanup(func() { util.Config = old })
+	store := InitConfigCreateTestStore()
+	t.Cleanup(store.Close)
+	projectID, repositoryID := newTemplateTestProject(t, store)
+	env, err := store.CreateEnvironment(db.Environment{ProjectID: projectID, Name: "env", JSON: "{}"})
+	require.NoError(t, err)
+	var badID int
+	for i := 503; i >= 0; i-- {
+		tpl, err := store.CreateTemplate(db.Template{
+			ProjectID: projectID, RepositoryID: repositoryID, Name: fmt.Sprintf("%03d", i),
+			Playbook: "play.yml", EnvironmentIDs: []int{env.ID},
+		})
+		require.NoError(t, err)
+		if i == 502 {
+			badID = tpl.ID
+		}
+	}
+	_, err = store.exec(fmt.Sprintf(`create temp view project__template_environment as
+		select project_id, template_id,
+			case when template_id=%d then abs(-9223372036854775808) else environment_id end as environment_id
+		from main.project__template_environment`, badID))
+	require.NoError(t, err)
+	var reads templateEnvironmentReads
+	store.Sql().TraceOn("", &reads)
+	partial, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	store.Sql().TraceOff()
+	require.ErrorContains(t, err, "integer overflow")
+	assert.LessOrEqual(t, reads.count, 4)
+	assert.Zero(t, store.Sql().Db.Stats().InUse)
+	require.Len(t, partial, 502)
+	assert.Equal(t, "501", partial[501].Name)
+	assert.Equal(t, []int{env.ID}, partial[501].EnvironmentIDs)
+	list, err := store.GetTemplates(projectID, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	require.ErrorContains(t, err, "integer overflow")
+	assert.Nil(t, list)
+}
+
+func TestTemplateEnvironmentBatches(t *testing.T) {
+	old := util.Config
+	t.Cleanup(func() { util.Config = old })
+	store := InitConfigCreateTestStore()
+	t.Cleanup(store.Close)
+	projectID, repositoryID := newTemplateTestProject(t, store)
+	first, err := store.CreateEnvironment(db.Environment{ProjectID: projectID, Name: "first", JSON: "{}"})
+	require.NoError(t, err)
+	last, err := store.CreateEnvironment(db.Environment{ProjectID: projectID, Name: "last", JSON: "{}"})
+	require.NoError(t, err)
+
+	create := func(name string, ids ...int) db.Template {
+		t.Helper()
+		tpl, err := store.CreateTemplate(db.Template{
+			ProjectID: projectID, RepositoryID: repositoryID, Name: name, Playbook: "play.yml", EnvironmentIDs: ids,
+		})
+		require.NoError(t, err)
+		return tpl
+	}
+	both := create("c", last.ID, first.ID, last.ID)
+	one := create("b", last.ID)
+	empty := create("a")
+	other, err := store.CreateProject(db.Project{Name: "other"})
+	require.NoError(t, err)
+	_, err = store.exec("insert into project__template_environment (project_id, template_id, environment_id) values (?, ?, ?)",
+		other.ID, empty.ID, first.ID)
+	require.NoError(t, err)
+
+	var reads templateEnvironmentReads
+	store.Sql().TraceOn("", &reads)
+	list, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	store.Sql().TraceOff()
+	require.NoError(t, err)
+	require.Len(t, list, 3)
+	assert.Equal(t, 1, reads.count)
+	assert.Equal(t, []int{empty.ID, one.ID, both.ID}, []int{list[0].ID, list[1].ID, list[2].ID})
+	assert.Equal(t, []int{}, list[0].EnvironmentIDs)
+	assert.Zero(t, list[0].EnvironmentID)
+	assert.Equal(t, []int{last.ID}, list[1].EnvironmentIDs)
+	assert.Equal(t, []int{first.ID, last.ID}, list[2].EnvironmentIDs)
+	assert.Equal(t, first.ID, list[2].EnvironmentID)
+
+	// Simulate a malformed junction row without changing the fixture's constraints.
+	_, err = store.exec("create temp table project__template_environment as select * from main.project__template_environment")
+	require.NoError(t, err)
+	_, err = store.exec("update project__template_environment set environment_id='bad' where template_id=?", one.ID)
+	require.NoError(t, err)
+	partial, err := store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	require.ErrorContains(t, err, "environment_id")
+	assert.Equal(t, list[:1], partial)
+
+	// A later statement failure must not hide the earlier conversion error
+	// or discard the templates that precede it in list order.
+	_, err = store.exec(fmt.Sprintf(`alter table temp.project__template_environment rename to memberships;
+		create temp view project__template_environment as
+		select project_id, template_id,
+			case when template_id=%d then abs(-9223372036854775808) else environment_id end as environment_id
+		from memberships`, both.ID))
+	require.NoError(t, err)
+	_, err = store.GetTemplateEnvironments(projectID, both.ID)
+	require.ErrorContains(t, err, "integer overflow")
+	partial, err = store.GetTemplatesWithPermissions(projectID, 0, db.TemplateFilter{}, db.RetrieveQueryParams{})
+	require.ErrorContains(t, err, "environment_id")
+	assert.Equal(t, list[:1], partial)
 }
 
 func TestCreateTemplateReturnsPersistedVaultIDs(t *testing.T) {
